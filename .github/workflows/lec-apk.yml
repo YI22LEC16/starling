@@ -1,0 +1,80 @@
+name: lec-apk
+# LEC fork (unofficial): Starling 0.9.2 + the five LEC server mods bundled
+# (packaging/android/lec-mods/, imported and turned on at first start) +
+# Simplified Chinese launcher text. Package io.github.juanluci.starling.lec,
+# installed beside the official release, signed with a throwaway debug key
+# build_apk.py makes where no keystore secret is set. Arm64 only: that is
+# what the friends' phones and the native-mod Compile service use.
+# Run it from the Actions tab (workflow_dispatch) or by pushing lec-fork.
+on:
+  workflow_dispatch:
+  push:
+    branches: [lec-fork]
+permissions:
+  contents: read
+concurrency:
+  group: lec-apk-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      # This branch only carries the workflow and lec.patch; the build base
+      # is the v0.9.2 tag, with the LEC changes applied on top.
+      - name: Check out v0.9.2 and apply the LEC patch
+        run: |
+          cp lec.patch "$RUNNER_TEMP/lec.patch"
+          git checkout v0.9.2
+          git apply "$RUNNER_TEMP/lec.patch"
+          git status --short | head -20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - name: Install the build-tools, platform and NDK build_apk.py pins
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "build-tools;35.0.0" "platforms;android-36" "ndk;28.2.13676358" > /dev/null
+      - name: Install Rust for Android and cargo-ndk
+        run: |
+          bash tools/ci/rustup_install.sh --profile minimal --component rust-src --target aarch64-linux-android
+          cargo install cargo-ndk --version 3.5.4 --locked
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: android-arm64-v8a
+      # As android.yml: the staged game and the game/mod API as dylibs, so a
+      # native mod library from Compile loads in this APK's game.
+      - name: The staged game
+        run: |
+          staged=$(python3 tools/prebuilt_game.py stage "$RUNNER_TEMP/staging" --widen | tail -1)
+          rsync -a --delete --exclude .git --exclude target "$staged/" ./
+          ls functions.json internals.json loops.json
+      - name: The game and the mod API as dylibs
+        run: python3 tools/android_native_sdk.py prepare
+      # The five mods are stored base64 (.hmod.b64) so they can be pushed as
+      # text; decode them back to .hmod for build_apk.py to bundle.
+      - name: Decode the bundled mods
+        run: |
+          for f in packaging/android/lec-mods/*.hmod.b64; do
+            base64 -d "$f" > "${f%.b64}" && rm "$f"
+          done
+          ls -l packaging/android/lec-mods/
+      - name: Build the LEC APK
+        env:
+          RUSTFLAGS: '-C prefer-dynamic'
+        run: python packaging/android/build_apk.py --abi arm64-v8a --profile quick --lec --zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: starling-lec-apk-arm64
+          path: |
+            target/android/starling-*.apk
+            target/android/starling-*.zip
+          if-no-files-found: error
+          retention-days: 90
